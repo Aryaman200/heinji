@@ -45,6 +45,21 @@ jobs:
           test "$(status -X POST -d '{"question":"hi"}' localhost:8080/v1/ask)" = 401
           test "$(status localhost:8080/)" = 404
 
+      # The program with the libraries it needs, for hosts that take a zip instead of a container.
+      - name: Collect the Linux files
+        run: |
+          mkdir bundle
+          docker cp app:/usr/local/bin/heinji bundle/
+          docker cp -L app:/usr/lib/x86_64-linux-gnu/libssl.so.3 bundle/
+          docker cp -L app:/usr/lib/x86_64-linux-gnu/libcrypto.so.3 bundle/
+          docker cp -L app:/etc/ssl/certs/ca-certificates.crt bundle/
+          cp deploy/run.sh bundle/
+      - uses: actions/upload-artifact@v7
+        with:
+          name: heinji-linux
+          path: bundle
+          retention-days: 7
+
       - uses: docker/login-action@v4
         if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
         with:

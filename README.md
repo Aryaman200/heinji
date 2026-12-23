@@ -10,7 +10,17 @@ A small, fast research and fact-checking chat. Rust server, no JavaScript depend
 ## How it finds evidence
 
 - It asks `gemini-2.5-flash` first. If Google doesn't offer that model to your key, it switches to `gemini-3.5-flash-lite`. Set `GEMINI_MODEL` to choose another.
-- It uses Google Search through Gemini. If your key has no quota for that, it searches Wikipedia and Europe PMC instead, and tries Google again after an hour.
+- It uses Google Search through Gemini. If your key has no quota for that, it searches these free sources instead, and tries Google again after an hour:
+
+  | Source | Used for |
+  |---|---|
+  | Wikipedia | General knowledge |
+  | Europe PMC | Medical and life science papers. Retracted papers are left out and preprints are labelled |
+  | DOAJ | Papers in any subject, from vetted open access journals |
+  | ERIC | Peer-reviewed education research (US Department of Education) |
+  | MedlinePlus | Health topics (US National Library of Medicine) |
+  | World Bank | Official country statistics |
+
 - Wikipedia allows about 10 requests a minute (roughly 3 questions). Set `CONTACT` in `.env` to an email or web page of yours to raise that to 200.
 - The line under each answer names the model and search that were used.
 

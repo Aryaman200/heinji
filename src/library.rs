@@ -1,18 +1,66 @@
-//! Free, keyless sources: Wikipedia for general knowledge, Europe PMC for papers.
+//! Free sources that need no key. Each one is either edited, peer reviewed or official,
+//! and anything weaker, such as a preprint, is labelled.
 
-use futures_util::future::join_all;
-use serde::Serialize;
+use futures_util::{FutureExt, future::join_all};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{collections::HashSet, time::Duration};
 
 const TIMEOUT: Duration = Duration::from_secs(8);
 const EXCERPT: usize = 2400;
 
+/// What to look up, and where. Gemini fills this in for each question.
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub struct Plan {
+    pub wikipedia: Vec<String>,
+    pub papers: Vec<String>,
+    pub journals: Vec<String>,
+    pub education: Vec<String>,
+    pub health: Vec<String>,
+    /// World Bank series as COUNTRY/INDICATOR, such as IND/SP.DYN.LE00.IN.
+    pub statistics: Vec<String>,
+}
+
+impl Plan {
+    /// Drops blanks and keeps the number of requests small.
+    pub fn trim(&mut self) {
+        for (list, max) in [
+            (&mut self.wikipedia, 2), (&mut self.papers, 2), (&mut self.journals, 1),
+            (&mut self.education, 1), (&mut self.health, 1), (&mut self.statistics, 3),
+        ] {
+            list.retain(|q| !q.trim().is_empty());
+            list.truncate(max);
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.topics().is_empty() && self.statistics.is_empty()
+    }
+
+    /// The searches in words, for showing progress.
+    pub fn topics(&self) -> Vec<&str> {
+        let mut all: Vec<&str> = Vec::new();
+        for q in [&self.wikipedia, &self.papers, &self.journals, &self.education, &self.health].into_iter().flatten() {
+            if !all.iter().any(|a| a.eq_ignore_ascii_case(q)) {
+                all.push(q);
+            }
+        }
+        all
+    }
+}
+
 #[derive(Serialize, Clone)]
 pub struct Source {
     pub title: String,
     pub url: String,
     pub site: String,
+    /// encyclopedia, journal, preprint, health, education or statistics.
+    pub kind: &'static str,
+    /// Something the reader should know, such as "Systematic review".
+    pub note: &'static str,
+    /// The service that supplied it.
+    pub provider: &'static str,
     pub text: String,
 }
 
@@ -20,32 +68,62 @@ pub struct Source {
 pub struct Busy;
 
 /// Returns what was found, and whether any source failed to answer.
-pub async fn search(http: &reqwest::Client, question: &str, wiki: &[String], papers: &[String]) -> (Vec<Source>, bool) {
-    let (wiki, papers) = tokio::join!(
-        join_all(wiki.iter().map(|q| wikipedia(http, q, question))),
-        join_all(papers.iter().map(|q| europe_pmc(http, q))),
-    );
-    let (mut seen, mut sources, mut failed) = (HashSet::new(), Vec::new(), false);
-    for result in wiki.into_iter().chain(papers) {
+pub async fn search(http: &reqwest::Client, question: &str, plan: &Plan) -> (Vec<Source>, bool) {
+    let mut jobs = Vec::new();
+    jobs.extend(plan.statistics.iter().map(|q| world_bank(http, q).boxed()));
+    jobs.extend(plan.health.iter().map(|q| medline_plus(http, q).boxed()));
+    jobs.extend(plan.papers.iter().map(|q| europe_pmc(http, q).boxed()));
+    jobs.extend(plan.journals.iter().map(|q| doaj(http, q).boxed()));
+    jobs.extend(plan.education.iter().map(|q| eric(http, q).boxed()));
+    jobs.extend(plan.wikipedia.iter().map(|q| wikipedia(http, q, question).boxed()));
+
+    let (mut seen, mut sources, mut failed) = (HashSet::new(), Vec::<Source>::new(), false);
+    for result in join_all(jobs).await {
         match result {
-            Ok(found) => sources.extend(found.into_iter().filter(|s| !s.text.is_empty() && seen.insert(s.url.clone()))),
+            // The same paper can come from two services, so compare titles too.
+            Ok(found) => sources.extend(found.into_iter().filter(|s| {
+                !s.text.is_empty() && seen.insert(s.url.clone()) && seen.insert(format!("{} {}", s.provider == "Wikipedia", s.title.to_lowercase()))
+            })),
             Err(Busy) => failed = true,
         }
     }
     (sources, failed)
 }
 
-async fn get(http: &reqwest::Client, url: &str, query: &[(&str, &str)]) -> Result<Value, Busy> {
+async fn fetch(http: &reqwest::Client, url: &str, query: &[(&str, &str)]) -> Result<reqwest::Response, Busy> {
     let res = http.get(url).query(query).timeout(TIMEOUT).send().await;
-    let res = res.and_then(|r| r.error_for_status()).map_err(|_| Busy)?;
-    res.json().await.map_err(|_| Busy)
+    res.and_then(|r| r.error_for_status()).map_err(|_| Busy)
+}
+
+async fn get(http: &reqwest::Client, url: &str, query: &[(&str, &str)]) -> Result<Value, Busy> {
+    fetch(http, url, query).await?.json().await.map_err(|_| Busy)
+}
+
+/// Letters, numbers and spaces only, so a query can't be read as search syntax.
+fn words(q: &str) -> String {
+    let clean: String = q.chars().map(|c| if c.is_alphanumeric() { c } else { ' ' }).collect();
+    clean.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Search services rank loosely, so keep only papers that mention most of the query's words.
+fn on_topic(query: &str, s: &Source) -> bool {
+    let text = format!("{} {}", s.title, s.text).to_lowercase();
+    let query = query.to_lowercase();
+    // Compare the start of each word, so "vaccine" matches "vaccination".
+    let stems: Vec<String> = words(&query).split(' ').filter(|w| w.chars().count() > 3).map(|w| w.chars().take(6).collect()).collect();
+    let hits = stems.iter().filter(|w| text.contains(w.as_str())).count();
+    hits * 4 >= stems.len() * 3
+}
+
+fn abstract_of(text: &str) -> String {
+    strip_tags(&unescape(text)).chars().take(EXCERPT).collect()
 }
 
 /// One request per query: finds articles and returns their text together.
 async fn wikipedia(http: &reqwest::Client, q: &str, question: &str) -> Result<Vec<Source>, Busy> {
     let found = get(http, "https://en.wikipedia.org/w/api.php", &[
         ("action", "query"), ("format", "json"), ("formatversion", "2"),
-        ("generator", "search"), ("gsrlimit", "3"), ("gsrsearch", q),
+        ("generator", "search"), ("gsrlimit", "2"), ("gsrsearch", q),
         ("prop", "revisions|info"), ("rvprop", "content"), ("rvslots", "main"), ("inprop", "url"),
     ])
     .await?;
@@ -60,6 +138,9 @@ async fn wikipedia(http: &reqwest::Client, q: &str, question: &str) -> Result<Ve
                 title: page["title"].as_str()?.into(),
                 url: page["fullurl"].as_str()?.into(),
                 site: "Wikipedia".into(),
+                kind: "encyclopedia",
+                note: "",
+                provider: "Wikipedia",
                 text: excerpt(&plain(wikitext), &query),
             })
         })
@@ -131,26 +212,165 @@ fn link_end(s: &str) -> Option<usize> {
     None
 }
 
+/// Biomedical papers. Retracted ones are left out, reviews come first and preprints are labelled.
 async fn europe_pmc(http: &reqwest::Client, q: &str) -> Result<Vec<Source>, Busy> {
+    let query = format!("({}) NOT PUB_TYPE:\"Retracted Publication\"", words(q));
     let found = get(http, "https://www.ebi.ac.uk/europepmc/webservices/rest/search", &[
-        ("format", "json"), ("resultType", "core"), ("pageSize", "3"), ("query", q),
+        ("format", "json"), ("resultType", "core"), ("pageSize", "12"), ("query", &query),
     ])
     .await?;
-    Ok(found["resultList"]["result"]
+    let mut papers: Vec<(u8, Source)> = found["resultList"]["result"]
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(|r| {
+            let types = r["pubTypeList"]["pubType"].to_string().to_lowercase();
+            let (rank, kind, note) = if r["source"] == "PPR" || types.contains("preprint") {
+                (2, "preprint", "Preprint, not peer reviewed")
+            } else if types.contains("meta-analysis") || types.contains("systematic review") {
+                (0, "journal", "Systematic review")
+            } else {
+                (1, "journal", "")
+            };
             let journal = r["journalInfo"]["journal"]["title"].as_str().unwrap_or("Europe PMC");
             let year = r["pubYear"].as_str().unwrap_or("");
-            Some(Source {
+            Some((rank, Source {
                 title: strip_tags(r["title"].as_str()?).trim_end_matches('.').into(),
                 url: format!("https://europepmc.org/article/{}/{}", r["source"].as_str()?, r["id"].as_str()?),
                 site: format!("{journal} {year}").trim().into(),
-                text: strip_tags(r["abstractText"].as_str()?).chars().take(EXCERPT).collect(),
+                kind,
+                note,
+                provider: "Europe PMC",
+                text: abstract_of(r["abstractText"].as_str()?),
+            }))
+        })
+        .collect();
+    papers.sort_by_key(|(rank, _)| *rank);
+    Ok(papers.into_iter().map(|(_, s)| s).filter(|s| on_topic(q, s)).take(3).collect())
+}
+
+/// The Directory of Open Access Journals: any subject, from journals it has vetted.
+async fn doaj(http: &reqwest::Client, q: &str) -> Result<Vec<Source>, Busy> {
+    let mut url = reqwest::Url::parse("https://doaj.org/api/search/articles/").expect("valid address");
+    url.path_segments_mut().expect("has a path").pop_if_empty().push(&words(q));
+    let found = get(http, url.as_str(), &[("pageSize", "10")]).await?;
+    Ok(found["results"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|r| {
+            let b = &r["bibjson"];
+            let journal = b["journal"]["title"].as_str().unwrap_or("Open access journal");
+            Some(Source {
+                title: strip_tags(b["title"].as_str()?),
+                url: format!("https://doaj.org/article/{}", r["id"].as_str()?),
+                site: format!("{journal} {}", b["year"].as_str().unwrap_or("")).trim().into(),
+                kind: "journal",
+                note: "",
+                provider: "DOAJ",
+                text: abstract_of(b["abstract"].as_str()?),
             })
         })
+        .filter(|s| on_topic(q, s))
+        .take(3)
         .collect())
+}
+
+/// Peer-reviewed education research from the US Department of Education's ERIC library.
+async fn eric(http: &reqwest::Client, q: &str) -> Result<Vec<Source>, Busy> {
+    let query = format!("{} AND peerreviewed:T", words(q));
+    let found = get(http, "https://api.ies.ed.gov/eric/", &[
+        ("format", "json"), ("rows", "8"), ("search", &query), ("fields", "id,title,description,source,publicationdateyear"),
+    ])
+    .await?;
+    Ok(found["response"]["docs"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|r| {
+            let year = r["publicationdateyear"].as_i64().map(|y| y.to_string()).unwrap_or_default();
+            Some(Source {
+                title: unescape(r["title"].as_str()?),
+                url: format!("https://eric.ed.gov/?id={}", r["id"].as_str()?),
+                site: format!("{} {year}", unescape(r["source"].as_str().unwrap_or("ERIC"))).trim().into(),
+                kind: "education",
+                note: "",
+                provider: "ERIC",
+                text: abstract_of(r["description"].as_str()?),
+            })
+        })
+        .filter(|s| on_topic(q, s))
+        .take(2)
+        .collect())
+}
+
+/// Plain-language health topics written by the US National Library of Medicine.
+async fn medline_plus(http: &reqwest::Client, q: &str) -> Result<Vec<Source>, Busy> {
+    let query = words(q);
+    let res = fetch(http, "https://wsearch.nlm.nih.gov/ws/query", &[("db", "healthTopics"), ("retmax", "2"), ("term", &query)]).await?;
+    Ok(parse_medline(&res.text().await.map_err(|_| Busy)?))
+}
+
+fn parse_medline(xml: &str) -> Vec<Source> {
+    let between = |s: &str, a: &str, b: &str| -> Option<String> {
+        let rest = &s[s.find(a)? + a.len()..];
+        Some(rest[..rest.find(b)?].to_string())
+    };
+    xml.split("<document ")
+        .skip(1)
+        .filter_map(|doc| {
+            let field = |name: &str| between(doc, &format!("<content name=\"{name}\">"), "</content>").map(|v| {
+                // Tags arrive escaped inside the XML. Keep paragraph ends as line breaks.
+                strip_tags(&unescape(&v).replace("</p>", "\n").replace("</li>", "\n")).trim().to_string()
+            });
+            Some(Source {
+                title: field("title")?,
+                url: between(doc, "url=\"", "\"").filter(|u| u.starts_with("https://"))?,
+                site: "MedlinePlus, US National Library of Medicine".into(),
+                kind: "health",
+                note: "",
+                provider: "MedlinePlus",
+                text: field("FullSummary")?.chars().take(EXCERPT).collect(),
+            })
+        })
+        .collect()
+}
+
+fn unescape(s: &str) -> String {
+    s.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&#39;", "'").replace("&apos;", "'").replace("&amp;", "&")
+}
+
+/// Official country statistics: the latest few values of one World Bank series.
+async fn world_bank(http: &reqwest::Client, series: &str) -> Result<Vec<Source>, Busy> {
+    let safe = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_');
+    let Some((country, indicator)) = series.trim().split_once('/').filter(|(c, i)| safe(c) && safe(i) && !c.contains('.')) else {
+        return Ok(Vec::new());
+    };
+    let url = format!("https://api.worldbank.org/v2/country/{country}/indicator/{indicator}");
+    let found = get(http, &url, &[("format", "json"), ("mrnev", "6")]).await?;
+    Ok(parse_world_bank(&found, indicator).into_iter().collect())
+}
+
+fn parse_world_bank(found: &Value, indicator: &str) -> Option<Source> {
+    let rows = found[1].as_array()?;
+    let first = rows.first()?;
+    let (name, place) = (first["indicator"]["value"].as_str()?, first["country"]["value"].as_str()?);
+    let values: Vec<String> = rows
+        .iter()
+        .filter_map(|r| Some(format!("{} in {}", r["value"].as_f64()?, r["date"].as_str()?)))
+        .collect();
+    if values.is_empty() {
+        return None;
+    }
+    Some(Source {
+        title: format!("{name}: {place}"),
+        url: format!("https://data.worldbank.org/indicator/{indicator}?locations={}", first["country"]["id"].as_str()?),
+        site: "World Bank Open Data".into(),
+        kind: "statistics",
+        note: "",
+        provider: "World Bank",
+        text: format!("{name}, {place}: {}.", values.join(", ")),
+    })
 }
 
 /// The opening paragraph plus the paragraphs that best match the query.
@@ -228,6 +448,32 @@ mod tests {
         assert_eq!(plain(w), "The Great Wall is long “indeed”.");
         assert_eq!(plain("[[broken"), "");
         assert_eq!(plain("a<ref"), "a");
+    }
+
+    #[test]
+    fn medline_topics() {
+        let xml = r#"<list><document rank="0" url="https://medlineplus.gov/x.html"><content name="title">&lt;span class="q"&gt;Flu&lt;/span&gt; Shot</content><content name="FullSummary">&lt;p&gt;It isn&#39;t live.&lt;/p&gt;&lt;p&gt;A &amp;amp; B&lt;/p&gt;</content></document><document url="http://bad"><content name="title">x</content></document></list>"#;
+        let found = parse_medline(xml);
+        assert_eq!(found.len(), 1);
+        assert_eq!((found[0].title.as_str(), found[0].url.as_str()), ("Flu Shot", "https://medlineplus.gov/x.html"));
+        assert!(found[0].text.starts_with("It isn't live.\nA &"));
+        assert!(parse_medline("not xml").is_empty());
+    }
+
+    #[test]
+    fn off_topic_papers_are_dropped() {
+        let paper = |title: &str| Source { title: title.into(), url: String::new(), site: String::new(), kind: "journal", note: "", provider: "DOAJ", text: String::new() };
+        assert!(on_topic("vaccine autism", &paper("Vaccination and autism: a cohort study")));
+        assert!(!on_topic("vaccine autism", &paper("Mortality and antidepressants in autism")));
+        assert!(!on_topic("homework student achievement", &paper("Student achievement in statistics labs")));
+    }
+
+    #[test]
+    fn world_bank_series() {
+        let row = |v: Value, y: &str| serde_json::json!({"indicator": {"value": "Life expectancy"}, "country": {"id": "IN", "value": "India"}, "date": y, "value": v});
+        let good = serde_json::json!([{}, [row(72.2.into(), "2024"), row(Value::Null, "2023")]]);
+        assert_eq!(parse_world_bank(&good, "SP").unwrap().text, "Life expectancy, India: 72.2 in 2024.");
+        assert!(parse_world_bank(&serde_json::json!([{"message": []}]), "SP").is_none());
     }
 
     #[test]

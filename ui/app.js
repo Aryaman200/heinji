@@ -216,12 +216,14 @@ function passage(text, claims) {
   const cut = found.length > 280 || (found && !/[.!?]["”’)\]]*$/.test(found));
   return cut ? found.slice(0, 280).replace(/\s+\S*$/, "") + "…" : found;
 }
+const KINDS = { encyclopedia: "book-open-text", journal: "flask", preprint: "flask", health: "heartbeat", education: "graduation-cap", statistics: "chart-bar" };
 function sourceCard(s, n, claims) {
   const li = el("li", "source"), body = el("div"), a = el("a", "", s.title || s.url), kind = el("p", "kind");
   li.dataset.n = n; li.dataset.hue = (n - 1) % 6; li.tabIndex = -1; li.style.setProperty("--i", n);
   if (/^https?:/.test(s.url)) a.href = s.url;
   a.target = "_blank"; a.rel = "noopener noreferrer"; a.append(icon("arrow-square-out"));
-  kind.append(icon(s.site === "Wikipedia" ? "book-open-text" : s.site === "Web" ? "globe-hemisphere-west" : "flask"), s.site);
+  kind.append(icon(KINDS[s.kind] ?? (s.site === "Wikipedia" ? "book-open-text" : s.site === "Web" ? "globe-hemisphere-west" : "flask")), el("span", "", s.site));
+  if (s.note) kind.append(el("span", s.kind === "preprint" ? "tag warn" : "tag", s.note));
   body.append(a, kind); li.append(el("span", "num", n), body);
   const quote = passage(s.text, claims);
   if (quote) li.append(el("blockquote", "", "“" + quote + "”"));

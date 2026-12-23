@@ -17,7 +17,7 @@ Runs on the user's own computer from `start.bat`, in a browser. Has Fact-check a
 
 ## Capabilities and Constraints
 - Rust server, plain HTML, CSS and JavaScript, no frontend dependencies. Must stay light and fast.
-- Uses Gemini Flash. Evidence comes from Google Search when the key allows it, otherwise Wikipedia and Europe PMC.
+- Uses Gemini Flash. Evidence comes from Google Search when the key allows it, otherwise from Wikipedia, Europe PMC, DOAJ, ERIC, MedlinePlus and the World Bank.
 - Verdicts: True, Mostly true, Mixed, Mostly false, False, Unproven.
 - An answer with no cited source must say so.
 - Chats are kept in the browser.

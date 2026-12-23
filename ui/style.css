@@ -185,7 +185,10 @@ main { flex: 1 0 auto; padding-block: .25rem 2rem; }
 .source a { color: inherit; font-weight: 600; line-height: 1.35; text-decoration-color: transparent; transition: text-decoration-color .15s; }
 .source a:hover { text-decoration-color: currentColor; }
 .source a .i { width: 1em; height: 1em; margin-left: .3em; vertical-align: -.12em; color: var(--soft); }
-.kind { display: flex; align-items: center; gap: .35rem; margin-top: .15rem; font-size: .9375rem; color: var(--soft); }
+.tag { padding: .1rem .45rem 0; border-radius: 5px; font-size: .8125rem; font-weight: 600; color: var(--ink); background: var(--well); }
+.source .tag { border: 1px solid var(--line); }
+.source .tag.warn { background: var(--marigold); color: var(--on-marigold); border-color: transparent; }
+.kind { display: flex; flex-wrap: wrap; align-items: center; gap: .35rem; margin-top: .15rem; font-size: .9375rem; color: var(--soft); }
 .kind .i { width: 1rem; height: 1rem; }
 .source blockquote { grid-column: 1 / -1; margin-top: .6rem; font-size: 1rem; line-height: 1.45; text-wrap: pretty; overflow-wrap: anywhere; }
 .reading .num { display: none; }

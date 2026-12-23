@@ -108,7 +108,7 @@ async fn run(gemini: &Gemini, ask: Ask) -> Result<Value, String> {
         .flatten()
         .enumerate()
         .filter(|(i, _)| cites(answer, i + 1))
-        .map(|(i, s)| json!({"number": i + 1, "title": s["title"], "url": s["url"], "site": s["site"]}))
+        .map(|(i, s)| json!({"number": i + 1, "title": s["title"], "url": s["url"], "site": s["site"], "type": s["kind"], "note": s["note"]}))
         .collect();
     Ok(json!({
         "verdict": verdict, "answer": answer, "sources": cited,
