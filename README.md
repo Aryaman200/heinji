@@ -46,6 +46,24 @@ To replace the key, change it in `.env` and restart. On Azure, keep it in Key Va
 
 By default only this computer can connect. With `HOST=0.0.0.0`, HEINJI?! serves the API only, over plain HTTP, so put it behind HTTPS.
 
+## Use it from AI apps (MCP)
+
+HEINJI?! is also an MCP server with two tools: `fact_check` and `research`.
+
+On this computer, which needs no key:
+
+```
+claude mcp add --scope user heinji -- C:\path\to\heinji\target\release\heinji.exe mcp
+```
+
+Or in an app's MCP settings file:
+
+```json
+{"mcpServers": {"heinji": {"command": "C:\\path\\to\\heinji\\target\\release\\heinji.exe", "args": ["mcp"]}}}
+```
+
+Over HTTP, use `/mcp` on a running copy, with the header `Authorization: Bearer <HEINJI_API_KEY>`.
+
 ## GitHub Actions
 
 Every push to `main` runs the tests, builds a container, checks it, and publishes it to GitHub's container registry as `ghcr.io/<owner>/heinji`. Actions builds the app but doesn't keep it running; a host such as Azure Container Apps does that.

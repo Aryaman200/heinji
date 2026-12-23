@@ -1,6 +1,7 @@
 mod api;
 mod gemini;
 mod library;
+mod mcp;
 
 use axum::{
     Json, Router,
@@ -152,6 +153,10 @@ async fn main() {
     }
     let app = Arc::new(gemini::Gemini::new(http, key, setting("GEMINI_MODEL")));
 
+    if std::env::args().nth(1).as_deref() == Some("mcp") {
+        return mcp::stdio(Arc::new(api::Api::new(app, None))).await;
+    }
+
     // Only this computer can connect unless HOST says otherwise (for example 0.0.0.0 in a container).
     let host = setting("HOST").unwrap_or_else(|| "127.0.0.1".into());
     let local = host == "127.0.0.1" || host == "localhost";
@@ -162,6 +167,7 @@ async fn main() {
     }
     let public = Router::new()
         .route("/v1/ask", post(api::ask))
+        .route("/mcp", post(mcp::http))
         .route("/health", get(|| async { "ok" }))
         .layer(DefaultBodyLimit::max(64 * 1024))
         .with_state(Arc::new(api::Api::new(app.clone(), api_key)));

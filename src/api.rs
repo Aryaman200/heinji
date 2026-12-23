@@ -19,15 +19,15 @@ const TIME_LIMIT: Duration = Duration::from_secs(120);
 
 pub struct Api {
     gemini: Arc<Gemini>,
-    key: Option<String>,
+    pub key: Option<String>,
     slots: Semaphore,
 }
 
 #[derive(Deserialize)]
 pub struct Ask {
-    question: String,
+    pub question: String,
     #[serde(default = "check")]
-    mode: Mode,
+    pub mode: Mode,
 }
 
 fn check() -> Mode {
@@ -38,14 +38,28 @@ impl Api {
     pub fn new(gemini: Arc<Gemini>, key: Option<String>) -> Self {
         Self { gemini, key, slots: Semaphore::new(AT_ONCE) }
     }
+
+    /// Checks the question, waits its turn and answers it. Shared by the API and MCP.
+    pub async fn answer(&self, ask: Ask) -> Result<Value, (StatusCode, String)> {
+        if ask.question.trim().is_empty() || ask.question.chars().count() > MAX_QUESTION {
+            return Err((StatusCode::BAD_REQUEST, "The question must be 1 to 8000 characters.".into()));
+        }
+        let Ok(_slot) = self.slots.try_acquire() else {
+            return Err((StatusCode::TOO_MANY_REQUESTS, "Too many questions at once. Try again shortly.".into()));
+        };
+        match tokio::time::timeout(TIME_LIMIT, run(&self.gemini, ask)).await {
+            Ok(result) => result.map_err(|message| (StatusCode::BAD_GATEWAY, message)),
+            Err(_) => Err((StatusCode::GATEWAY_TIMEOUT, "The answer took too long. Try again.".into())),
+        }
+    }
 }
 
-fn error(status: StatusCode, message: &str) -> Response {
+pub fn error(status: StatusCode, message: &str) -> Response {
     (status, Json(json!({"error": message}))).into_response()
 }
 
 /// Accepts `Authorization: Bearer <key>` or `x-api-key: <key>`.
-fn allowed(headers: &HeaderMap, key: &str) -> bool {
+pub fn allowed(headers: &HeaderMap, key: &str) -> bool {
     let text = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
     let given = text(header::AUTHORIZATION.as_str())
         .and_then(|v| v.strip_prefix("Bearer "))
@@ -65,16 +79,9 @@ pub async fn ask(State(api): State<Arc<Api>>, headers: HeaderMap, body: axum::bo
     let Ok(ask) = serde_json::from_slice::<Ask>(&body) else {
         return error(StatusCode::BAD_REQUEST, "Send JSON like {\"question\": \"...\", \"mode\": \"check\"}. Mode is check or research.");
     };
-    if ask.question.trim().is_empty() || ask.question.chars().count() > MAX_QUESTION {
-        return error(StatusCode::BAD_REQUEST, "The question must be 1 to 8000 characters.");
-    }
-    let Ok(_slot) = api.slots.try_acquire() else {
-        return error(StatusCode::TOO_MANY_REQUESTS, "Too many questions at once. Try again shortly.");
-    };
-    match tokio::time::timeout(TIME_LIMIT, run(&api.gemini, ask)).await {
-        Ok(Ok(answer)) => Json(answer).into_response(),
-        Ok(Err(message)) => error(StatusCode::BAD_GATEWAY, &message),
-        Err(_) => error(StatusCode::GATEWAY_TIMEOUT, "The answer took too long. Try again."),
+    match api.answer(ask).await {
+        Ok(answer) => Json(answer).into_response(),
+        Err((status, message)) => error(status, &message),
     }
 }
 
