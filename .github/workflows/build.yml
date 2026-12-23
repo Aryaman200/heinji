@@ -40,7 +40,7 @@ jobs:
         run: |
           if docker run --rm heinji:test; then echo "It must not start without a key"; exit 1; fi
           docker run -d --name app -p 8080:8080 -e HEINJI_API_KEY="$(openssl rand -hex 24)" heinji:test
-          curl -fsS --retry 10 --retry-connrefused --retry-delay 1 localhost:8080/health
+          curl -fsS --retry 15 --retry-all-errors --retry-delay 1 localhost:8080/health
           status() { curl -s -o /dev/null -w '%{http_code}' "$@"; }
           test "$(status -X POST -d '{"question":"hi"}' localhost:8080/v1/ask)" = 401
           test "$(status localhost:8080/)" = 404
