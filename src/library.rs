@@ -154,7 +154,10 @@ fn plain(wikitext: &str) -> String {
     let mut rest = wikitext;
     let mut depth = 0usize; // inside {{templates}} and {|tables|}
     while let Some(c) = rest.chars().next() {
-        if rest.starts_with("{{") || rest.starts_with("{|") {
+        if depth == 0 && let Some((measure, after)) = measurement(rest) {
+            out.push_str(&measure);
+            rest = after;
+        } else if rest.starts_with("{{") || rest.starts_with("{|") {
             depth += 1;
             rest = &rest[2..];
         } else if depth > 0 && (rest.starts_with("}}") || rest.starts_with("|}")) {
@@ -188,6 +191,22 @@ fn plain(wikitext: &str) -> String {
         }
     }
     strip_tags(&out).replace("&nbsp;", " ").replace("&ndash;", "–")
+}
+
+/// Reads `{{convert|400|km|mi}}` as "400 km", since dropping it would leave a gap in the sentence.
+fn measurement(s: &str) -> Option<(String, &str)> {
+    let (inside, after) = s.strip_prefix("{{")?.split_once("}}")?;
+    let mut parts = inside.split('|').map(str::trim);
+    if !["convert", "cvt"].contains(&parts.next()?.to_lowercase().as_str()) || inside.contains("{{") {
+        return None;
+    }
+    let (first, second) = (parts.next()?, parts.next()?);
+    // Ranges look like {{convert|370|to|460|km}}.
+    let text = match second {
+        "to" | "-" | "–" | "and" | "by" | "x" => format!("{first} {second} {} {}", parts.next()?, parts.next()?),
+        unit => format!("{first} {unit}"),
+    };
+    Some((text, after))
 }
 
 /// Where the link at the start of `s` closes, allowing for links nested in captions.
@@ -446,6 +465,7 @@ mod tests {
     fn wikitext_becomes_prose() {
         let w = "{{Infobox|a={{b|}}|c}}[[File:x.jpg|thumb|A [[wall]]]]The '''Great [[wall|Wall]]'''<ref name=\"a\" /> is<ref>{{cite}}</ref> [[long]]&nbsp;“indeed”.<!-- x -->{| t\n|-\n|}";
         assert_eq!(plain(w), "The Great Wall is long “indeed”.");
+        assert_eq!(plain("orbits {{convert|400|km|mi|abbr=on}} up, or {{cvt|370|to|460|km}}"), "orbits 400 km up, or 370 to 460 km");
         assert_eq!(plain("[[broken"), "");
         assert_eq!(plain("a<ref"), "a");
     }
