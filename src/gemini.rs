@@ -118,7 +118,7 @@ impl Gemini {
                 "tools": [{"google_search": {}}],
             });
             match self.call("streamGenerateContent?alt=sse", &body).await {
-                Ok(res) => google = Some(res),
+                Ok(res) => google = Some((body, res)),
                 // Many keys have a text quota but none for Google Search.
                 Err(f) if f.status == 429 => {
                     *self.search_paused_until.lock().unwrap() = Some(Instant::now() + SEARCH_PAUSE);
@@ -127,11 +127,19 @@ impl Gemini {
             }
         }
 
-        let (res, via) = match google {
-            Some(res) => (res, "Google Search".to_string()),
+        let (body, res, via) = match google {
+            Some((body, res)) => (body, res, "Google Search".to_string()),
             None => self.open_library(chat, &history, out).await?,
         };
-        self.relay(res, out).await?;
+        // Gemini sometimes ends a reply partway through. Ask once more before showing half an answer.
+        if !self.relay(res, out).await? {
+            out.send(json!({"t": "restart"})).await?;
+            out.send(json!({"t": "status", "v": "Gemini stopped early, asking again"})).await?;
+            let res = self.call("streamGenerateContent?alt=sse", &body).await.map_err(Failure::explain)?;
+            if !self.relay(res, out).await? {
+                out.send(json!({"t": "text", "v": "\n\n*Gemini stopped before finishing this answer.*"})).await?;
+            }
+        }
         out.send(json!({
             "t": "done",
             "ms": started.elapsed().as_millis() as u64,
@@ -143,7 +151,7 @@ impl Gemini {
 
     /// Plans searches with a quick call, runs them in parallel on free sources,
     /// then asks for an answer that cites what was found.
-    async fn open_library(&self, chat: &Chat, history: &Value, out: &Out) -> Result<(reqwest::Response, String), String> {
+    async fn open_library(&self, chat: &Chat, history: &Value, out: &Out) -> Result<(Value, reqwest::Response, String), String> {
         out.send(json!({"t": "status", "v": "Choosing what to look up"})).await?;
         let strings = json!({"type": "ARRAY", "items": {"type": "STRING"}});
         let plan = json!({
@@ -224,16 +232,25 @@ impl Gemini {
             "contents": history,
         });
         let res = self.call("streamGenerateContent?alt=sse", &body).await.map_err(Failure::explain)?;
-        Ok((res, via))
+        Ok((body, res, via))
     }
 
     /// Passes Gemini's stream to the browser, then adds Google's citations if there are any.
-    async fn relay(&self, res: reqwest::Response, out: &Out) -> Result<(), String> {
+    /// Returns false if Gemini stopped before finishing.
+    async fn relay(&self, res: reqwest::Response, out: &Out) -> Result<bool, String> {
         let mut bytes = res.bytes_stream();
         let (mut buf, mut full) = (Vec::<u8>::new(), String::new());
         let (mut grounding, mut finish) = (Value::Null, String::new());
-        while let Some(chunk) = bytes.next().await {
-            buf.extend_from_slice(&chunk.map_err(|_| "The connection to Gemini dropped. Try again.")?);
+        let mut open = true;
+        while open {
+            match bytes.next().await {
+                Some(chunk) => buf.extend_from_slice(&chunk.map_err(|_| "The connection to Gemini dropped. Try again.")?),
+                // The last line may arrive without a line break.
+                None => {
+                    buf.push(b'\n');
+                    open = false;
+                }
+            }
             while let Some(end) = buf.iter().position(|&b| b == b'\n') {
                 let line: Vec<u8> = buf.drain(..=end).collect();
                 let Some(data) = line.strip_prefix(b"data:") else { continue };
@@ -252,11 +269,12 @@ impl Gemini {
                 }
             }
         }
+        if finish != "STOP" {
+            eprintln!("Gemini ended a reply early: {}", if finish.is_empty() { "no reason given" } else { &finish });
+            return Ok(false);
+        }
         if full.trim().is_empty() {
             return Err("Gemini didn't return an answer. Try rephrasing the question.".into());
-        }
-        if finish == "MAX_TOKENS" || finish == "SAFETY" {
-            out.send(json!({"t": "text", "v": "\n\n*Gemini stopped before finishing this answer.*"})).await?;
         }
         if let Some(chunks) = grounding["groundingChunks"].as_array() {
             let sources: Vec<Value> = chunks
@@ -269,7 +287,7 @@ impl Gemini {
         if grounding["webSearchQueries"].is_array() {
             out.send(json!({"t": "queries", "v": grounding["webSearchQueries"]})).await?;
         }
-        Ok(())
+        Ok(true)
     }
 }
 

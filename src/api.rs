@@ -87,6 +87,7 @@ async fn run(gemini: &Gemini, ask: Ask) -> Result<Value, String> {
             let mut event: Value = serde_json::from_slice(&line).unwrap_or_default();
             match event["t"].as_str() {
                 Some("text") => text.push_str(event["v"].as_str().unwrap_or("")),
+                Some("restart") => text.clear(),
                 Some("replace") => text = event["v"].as_str().unwrap_or("").into(),
                 Some("sources") => sources = event["v"].take(),
                 Some("done") => done = event,

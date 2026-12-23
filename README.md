@@ -49,3 +49,13 @@ By default only this computer can connect. With `HOST=0.0.0.0`, HEINJI?! serves 
 ## GitHub Actions
 
 Every push to `main` runs the tests, builds a container, checks it, and publishes it to GitHub's container registry as `ghcr.io/<owner>/heinji`. Actions builds the app but doesn't keep it running; a host such as Azure Container Apps does that.
+
+## Hosted copy
+
+The API also runs on Azure App Service's free plan (resource group `heinji`). To update it, download the `heinji-linux` files from the latest Actions run, zip them, and run:
+
+```
+az webapp deploy -g heinji -n <app name> --src-path heinji.zip --type zip
+```
+
+Its address and key are in `.env` as `HEINJI_AZURE_URL` and `HEINJI_AZURE_KEY`.

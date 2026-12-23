@@ -376,6 +376,10 @@ function turnView(turn) {
       turn.sources.forEach((s, i) => ol.append(sourceCard({ ...s, text: "" }, i + 1, [])));
       box.append(el("h2", "", "Reading"), ol); reply.append(box);
     },
+    restart() {
+      cancelAnimationFrame(frame); frame = 0; reveal = 0;
+      prose = null; shown = null; blocks = [];
+    },
     more() { frame ||= requestAnimationFrame(step); },
     async settle() {
       const start = performance.now();
@@ -444,6 +448,7 @@ async function ask(text, how, chat = chats.get(current)) {
     sources: (e) => { turn.sources = e.v; view.reading(); },
     queries: (e) => { turn.queries = e.v; },
     text: (e) => { turn.text += e.v; view.more(); },
+    restart: () => { turn.text = ""; view.restart(); },
     replace: (e) => { turn.final = e.v; },
     error: (e) => { turn.error = e.v; },
     done: (e) => { turn.meta = `${modelName(e.model)} with ${e.via}, ${(e.ms / 1000).toFixed(1)} seconds`; },
